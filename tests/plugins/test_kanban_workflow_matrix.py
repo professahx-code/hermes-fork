@@ -22,8 +22,8 @@ from hermes_cli import kanban_workflow as kw
 W = kw.DEFAULT_WORKFLOW
 
 # Accepted moves whose card lands somewhere other than the requested column.
-# review -> todo goes through reopen_review_task, which re-gates to ``ready``.
-_KNOWN_REDIRECTS = {("review", "todo"): "ready"}
+# (Phase 1 fix: review -> todo now lands in ``todo`` when requested.)
+_KNOWN_REDIRECTS = {}
 
 
 def _load_plugin_router():
