@@ -97,3 +97,20 @@ def test_get_workflow(client):
     r = client.get("/k/workflow")
     assert r.status_code == 200
     assert r.json() == W.to_dict()
+
+
+def test_reopen_review_to_ready_lands_in_todo_when_parent_unsatisfied(client):
+    """Reopening a review task to ready must not bypass an unfinished parent."""
+    parent_id = client.post("/k/tasks", json={"title": "unfinished parent", "assignee": "planner"}).json()["task"]["id"]
+    child_id = _task_in(client, "review")
+
+    with kbc.connect_closing() as conn:
+        assert kb.link_tasks(conn, parent_id=parent_id, child_id=child_id) is False
+        assert kb.get_task(conn, child_id).status == "review"
+        assert kb._parents_satisfied(conn, child_id) is False
+
+    response = client.patch(f"/k/tasks/{child_id}", json={"status": "ready"})
+    assert response.status_code == 200
+
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, child_id).status == "todo"
