@@ -129,8 +129,8 @@ DEFAULT_WORKFLOW = Workflow(
         "ready": ("triage", "todo", "scheduled", "blocked", "review", "done"),
         "running": ("triage", "todo", "scheduled", "ready", "blocked", "review", "done"),
         "blocked": ("triage", "todo", "scheduled", "ready", "done"),
-        # Known quirk kept for zero behavior change: review -> todo lands in ``ready``
-        # (reopen_review_task ignores the requested target). Phase 1 fixes it.
+        # Reopening review honors the requested todo/ready target.
+        # An explicit ready target remains gated by parent satisfaction.
         "review": ("triage", "todo", "ready", "done"),
         "done": ("triage", "todo", "ready"),
         ARCHIVED: ("triage", "todo", "ready"),  # restore from the archive filter
