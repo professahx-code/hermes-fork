@@ -133,6 +133,11 @@ class TestParseLoopArgs:
 
         p = parse_loop_args("2m poll CI --times")
         assert p["error"] == "--times expects a positive integer"
+    def test_leading_times_flag_without_prompt_is_rejected(self):
+        from hermes_cli.loops import parse_loop_args
+
+        p = parse_loop_args("--times 3")
+        assert p["error"] == "missing prompt (usage: /loop [interval] <prompt>)"
 
     def test_until_flag(self):
         from hermes_cli.loops import parse_loop_args

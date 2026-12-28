@@ -89,7 +89,7 @@ For a bounded loop, `--times N` may also appear before the prompt:
 /loop --times 3 2m poll CI
 ```
 
-The run cap is parsed and enforced as three wakeups, not left inside the prompt text.
+The run cap is enforced as a maximum number of wakeups, rather than being treated as prompt text.
 
 `--forever` drops the backstop budget for that loop: it runs until the agent says `LOOP_COMPLETE`, an `--until` condition is met, or you stop it. `--times N` still caps a `--forever` loop if you give both.
 
