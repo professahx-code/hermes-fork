@@ -91,6 +91,7 @@ def parse_interval_token(token: str) -> Optional[int]:
 def parse_loop_args(text: str) -> dict[str, Any]:
     """Parse ``/loop [interval] <prompt> [--times N] [--until ...]``.
 
+    ``--times N`` is also accepted before the prompt, so a leading cap is not silently treated as prompt text.
     Returns ``{"interval_seconds": int|None, "prompt", "times", "until", "error"}``;
     ``interval_seconds`` None means self-paced, ``error`` is set for unusable input.
     """
@@ -108,7 +109,7 @@ def parse_loop_args(text: str) -> dict[str, Any]:
     # Pull trailing flags first so an interval-looking token inside the --until clause can't
     # confuse the front parse. --until consumes to end-of-line (or to a following --times).
     times, until = 0, ""
-    m_times = re.search(r"\s--times\s+(\S+)", raw)
+    m_times = re.search(r"(?:^|\s)--times\s+(\S+)", raw)
     if m_times:
         try:
             times = int(m_times.group(1))
@@ -117,6 +118,8 @@ def parse_loop_args(text: str) -> dict[str, Any]:
         except ValueError:
             return {**result, "error": f"--times expects a positive integer, got {m_times.group(1)!r}"}
         raw = (raw[: m_times.start()] + raw[m_times.end():]).strip()
+    elif re.search(r"(?:^|\s)--times(?=\s|$)", raw):
+        return {**result, "error": "--times expects a positive integer"}
 
     m_until = re.search(r"\s--until\s+(.+)$", raw, re.DOTALL)
     if m_until:

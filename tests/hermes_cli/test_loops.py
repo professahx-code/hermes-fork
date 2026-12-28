@@ -110,6 +110,30 @@ class TestParseLoopArgs:
         assert p["prompt"] == "poll CI"
         assert p["times"] == 30
 
+    def test_leading_times_flag(self):
+        from hermes_cli.loops import parse_loop_args
+
+        p = parse_loop_args("--times 3 poll CI")
+        assert p["interval_seconds"] is None
+        assert p["prompt"] == "poll CI"
+        assert p["times"] == 3
+        assert p["error"] is None
+
+    def test_leading_times_flag_with_interval(self):
+        from hermes_cli.loops import parse_loop_args
+
+        p = parse_loop_args("--times 3 2m poll CI")
+        assert p["interval_seconds"] == 120
+        assert p["prompt"] == "poll CI"
+        assert p["times"] == 3
+        assert p["error"] is None
+
+    def test_dangling_times_flag_is_rejected(self):
+        from hermes_cli.loops import parse_loop_args
+
+        p = parse_loop_args("2m poll CI --times")
+        assert p["error"] == "--times expects a positive integer"
+
     def test_until_flag(self):
         from hermes_cli.loops import parse_loop_args
 
