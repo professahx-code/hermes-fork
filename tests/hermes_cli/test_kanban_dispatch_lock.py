@@ -12,6 +12,7 @@ empty ``DispatchResult`` with ``skipped_locked=True`` and does no DB writes.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -78,4 +79,13 @@ def test_lock_is_board_scoped(conn):
         with kbc._dispatch_tick_lock(db_other) as held_b:
             assert held_b is True, "a lock on a different board must be independent"
 
+def test_hermetic_environment_scrubs_inherited_systemd_invocation_id():
+    """Ordinary unit tests must not inherit the runner's systemd unit identity.
 
+    Systemd-specific tests opt into the managed-unit path by setting
+    INVOCATION_ID themselves after the common hermetic fixture has run.
+    """
+    from tests._fixtures.env_filter import _HERMES_BEHAVIORAL_VARS
+
+    assert "INVOCATION_ID" in _HERMES_BEHAVIORAL_VARS
+    assert "INVOCATION_ID" not in os.environ
