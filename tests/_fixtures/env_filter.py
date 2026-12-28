@@ -169,6 +169,10 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     "HERMES_GATEWAY_SESSION",
     "HERMES_CRON_SESSION",
     "_HERMES_GATEWAY",
+    # systemd supplies INVOCATION_ID to every process in a unit. It is host
+    # launch context, not a Hermes test input; tests that exercise managed
+    # systemd behavior set it explicitly after this common scrub.
+    "INVOCATION_ID",
     "HERMES_PLATFORM",
     "HERMES_MODEL",
     "HERMES_INFERENCE_MODEL",
