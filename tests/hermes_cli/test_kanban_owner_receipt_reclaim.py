@@ -293,9 +293,14 @@ def test_a_timed_out_managed_run_is_booked_timed_out_not_left_for_the_crash_swee
     try:
         run = board.dead_attempt(
             "t_slow", worker_pid=worker.pid, worker_fingerprint=kbd._process_fingerprint(worker.pid),
-            owner_pid=os.getpid(), owner_birth=worker_birth(psutil.Process()), admission=("started", None))
+            owner_pid=os.getpid(), owner_birth="prior-owner-process-incarnation", admission=("started", None))
         board.event("t_slow", run, "worker_bound", {"pid": interpreter.pid,
                     "started_at": kbd._process_fingerprint(interpreter.pid)}, NOW)
+        # The recorded owner identity is from an earlier process incarnation. The bound
+        # interpreter remains live, so generic reclaim must hold; max-runtime enforcement
+        # may proceed only through submitter termination plus the under-lock bound check.
+        assert owner_reclaim_paused(board.conn, "t_slow") is True
+        assert owner_reclaim_blocked(board.conn, "t_slow") is True
         board.conn.execute("UPDATE tasks SET max_runtime_seconds = 1 WHERE id = 't_slow'")
         board.conn.commit()
 
