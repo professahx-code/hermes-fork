@@ -93,18 +93,31 @@ def test_pause_preserves_existing_block_loop_history(kanban_home: Path) -> None:
         assert reopened["block_kind"] == "transient"
         assert reopened["block_recurrences"] == 1
 
+        # Pause is an operator hold, not a retry: retain both the retry budget
+        # and last failure detail in addition to the block-loop counters.
+        conn.execute(
+            "UPDATE tasks SET consecutive_failures = 1, last_failure_error = ? WHERE id = ?",
+            ("provider timeout", task_id),
+        )
+        conn.commit()
+
         assert kb.pause_task(conn, task_id, reason="operator hold")
         paused = _task_row(conn, task_id)
         assert paused["status"] == "blocked"
         assert paused["block_kind"] == "paused"
-        assert _events(conn, task_id, "paused")[-1][1]["previous_block_kind"] == "transient"
-        assert _events(conn, task_id, "paused")[-1][1]["previous_block_recurrences"] == 1
+        pause_payload = _events(conn, task_id, "paused")[-1][1]
+        assert pause_payload["previous_block_kind"] == "transient"
+        assert pause_payload["previous_block_recurrences"] == 1
+        assert pause_payload["previous_consecutive_failures"] == 1
+        assert pause_payload["previous_last_failure_error"] == "provider timeout"
 
         assert kb.unblock_task(conn, task_id)
         resumed = _task_row(conn, task_id)
         assert resumed["status"] == "ready"
         assert resumed["block_kind"] == "transient"
         assert resumed["block_recurrences"] == 1
+        assert resumed["consecutive_failures"] == 1
+        assert resumed["last_failure_error"] == "provider timeout"
 
 
 def test_pause_and_resume_preserve_review_lane(kanban_home: Path) -> None:
