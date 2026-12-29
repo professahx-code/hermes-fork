@@ -790,6 +790,44 @@ def test_reopen_review_task_returns_to_ready(kanban_home: Path) -> None:
         assert kb.reopen_review_task(conn, tid) is False
 
 
+@pytest.mark.parametrize(
+    ("parent_done", "target_status", "expected_status"),
+    [
+        (True, "todo", "todo"),
+        (False, "ready", "todo"),
+        (True, "ready", "ready"),
+    ],
+)
+def test_reopen_review_task_honors_requested_target_and_parent_gate(
+    kanban_home: Path,
+    parent_done: bool,
+    target_status: str,
+    expected_status: str,
+) -> None:
+    """An explicit todo stays todo; an explicit ready is still dependency-gated."""
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="upstream", assignee="planner")
+        if parent_done:
+            assert kb.complete_task(conn, parent, result="upstream complete")
+        child = kb.create_task(
+            conn, title="reviewed child", assignee="builder", parents=[parent],
+        )
+        assert kb.request_review(
+            conn, child, summary="review handoff", reviewer="reviewer", force=True,
+        )
+        reviewed = kb.get_task(conn, child)
+        assert reviewed is not None and reviewed.status == "review"
+        assert reviewed.assignee == "reviewer"
+
+        assert kb.reopen_review_task(conn, child, target_status=target_status)
+        reopened = kb.get_task(conn, child)
+        assert reopened is not None
+        assert reopened.status == expected_status
+        assert reopened.assignee == "builder"
+        event = _events(conn, child, kind="review_reopened")[-1]
+        assert event[1]["status"] == expected_status
+
+
 def test_review_cycle_end_to_end(kanban_home: Path) -> None:
     """Full loop: run -> review -> follow-up reopen -> re-run -> review ->
     approve -> done. Never blocks, never triages, and stays wake-subscribed
