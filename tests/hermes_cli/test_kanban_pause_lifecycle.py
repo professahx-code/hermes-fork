@@ -83,7 +83,7 @@ def test_pause_and_resume_preserve_review_lane(kanban_home: Path) -> None:
         task_id = kb.create_task(conn, title="pause reviewer handoff", assignee="builder")
         claimed = kb.claim_task(conn, task_id)
         assert claimed is not None
-        assert kb.request_review(conn, task_id, summary="ready for review",
+        assert kb.request_review(conn, task_id, summary="ready for review", reviewer="reviewer",
                                  expected_run_id=claimed.current_run_id)
         assert kb.get_task(conn, task_id).status == "review"
 
