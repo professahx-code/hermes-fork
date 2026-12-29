@@ -3547,7 +3547,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         return True
 
 
-def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def reopen_review_task(conn: sqlite3.Connection, task_id: str, *, target_status: str | None = None) -> bool:
     """``review`` -> ``ready``/``todo`` so the implementer re-runs on the new
     comments; restores the implementer from the ``review_requested`` event.
     Preserves ``consecutive_failures`` and the block loop counter (review is
@@ -3558,7 +3558,13 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
             conn, task_id, statuses=("review",), now=now,
             note="invariant recovery on review reopen",
         )
-        new_status = _landing_status_after_parents(conn, task_id)
+        if target_status in ("todo", "ready"):
+            if target_status == "ready":
+                new_status = "ready" if _parents_satisfied(conn, task_id) else "todo"
+            else:
+                new_status = "todo"
+        else:
+            new_status = _landing_status_after_parents(conn, task_id)
         review_event = _latest_event(conn, task_id, "review_requested")
         handoff = _json_dict(_row_get(review_event, "payload"))
         implementer = _nonblank_str(handoff.get("implementer"))
