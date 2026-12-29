@@ -207,7 +207,7 @@ def _profile_author() -> str:
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
-    "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
+    "claim", "comment", "attach", "attach-rm", "complete", "edit", "block", "pause",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
@@ -1006,6 +1006,18 @@ def _cmd_block(args: argparse.Namespace) -> int:
         return _bulk_apply(ids, op, ok_msg, lambda tid: f"cannot block {tid}")
 
 
+def _cmd_pause(args: argparse.Namespace) -> int:
+    """Pause one task; a running worker must be safely terminated first."""
+    reason = _joined_words(getattr(args, "reason", None))
+    with kbc.connect_closing() as conn:
+        ok = kb.pause_task(conn, args.task_id, reason=reason)
+    return _ok_or_err(
+        ok,
+        f"cannot pause {args.task_id} (task is unknown, terminal, or not in a pausable state)",
+        f"Paused {args.task_id}" + (f": {reason}" if reason else ""),
+    )
+
+
 def _cmd_schedule(args: argparse.Namespace) -> int:
     from hermes_cli.kanban_db_schedule import resolve_deadline
 
@@ -1355,7 +1367,7 @@ _HANDLERS = {
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
-    "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
+    "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block, "pause": _cmd_pause,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
@@ -1383,7 +1395,8 @@ Common subcommands:
   `attach <id> <path>`  Attach a local file; `attachments <id>` to list
   `complete <id>…`      Mark task(s) done
   `request-review <id>` Enter first-class review; `request-changes <id> <reason>` returns an active review to its implementer
-  `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work (with --until, the dispatcher wakes it at the deadline); `unblock <id>` to revive
+  `block <id> [reason]` Mark blocked; `pause <id> [reason]` safely park work for later; `unblock <id>` resumes a paused/blocked task
+  `schedule <id> [reason]` parks time-delay work (with --until, the dispatcher wakes it at the deadline)
   `assign <id> <profile>`  Reassign
   `boards list`         Show all boards
   `assignees`           Known profiles + counts

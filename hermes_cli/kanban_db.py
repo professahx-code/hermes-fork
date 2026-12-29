@@ -1180,8 +1180,10 @@ def create_task(
     parents = tuple(p for p in parents if p)
     skills_list = _normalize_task_skills(skills)
 
-    # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
-    # race may insert twice, the next lookup stabilises on the newest.
+    # Optimistic lookup avoids taking the write lock for common retries.
+    # A second lookup under BEGIN IMMEDIATE below closes the concurrent-create
+    # race: callers that both miss here serialize, and the later writer returns
+    # the ID inserted by the first rather than creating a duplicate.
     if idempotency_key:
         row = conn.execute(
             "SELECT id FROM tasks WHERE idempotency_key = ? "
@@ -1207,6 +1209,17 @@ def create_task(
             # allow_nested: graph builders compose create_task under one outer
             # commit so the dispatcher never sees a half-built graph.
             with write_txn(conn, allow_nested=True):
+                # The optimistic lookup above is intentionally repeated after
+                # acquiring SQLite's IMMEDIATE write lock. This is the
+                # serialization point for two concurrent creators with one key.
+                if idempotency_key:
+                    row = conn.execute(
+                        "SELECT id FROM tasks WHERE idempotency_key = ? "
+                        "AND status != 'archived' "
+                        "ORDER BY created_at DESC LIMIT 1", (idempotency_key,),
+                    ).fetchone()
+                    if row:
+                        return row["id"]
                 task_status, tenant = initial_task_state(conn, parents, initial_status, triage, tenant)
                 # Project worktree: fresh dir under the repo + deterministic
                 # branch, instead of the random ``wt/<id>`` worker fallback.
@@ -1922,8 +1935,8 @@ def _synthesize_ended_run(
 # --- Dependency resolution (todo -> ready) ---
 
 def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when the newest ``blocked``/``unblocked``/``gave_up`` event says the
-    block must wait for an operator: an explicit ``kanban_block`` (#28712), or a
+    """True when the newest ``blocked``/``paused``/``unblocked`` event says the
+    task must wait for an operator: an explicit ``kanban_block`` (#28712), an
     breaker trip ``_record_task_failure`` stamped ``sticky`` — the clean-exit
     protocol-violation budget or a systemic same-error wave. Those trip on a
     policy independent of ``consecutive_failures``, so ``recompute_ready``'s
@@ -1935,10 +1948,10 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     """
     row = conn.execute(
         "SELECT kind FROM task_events "
-        "WHERE task_id = ? AND kind IN ('blocked', 'unblocked') "
+        "WHERE task_id = ? AND kind IN ('blocked', 'unblocked', 'paused') "
         "ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
-    if row and row["kind"] == "blocked":
+    if row and row["kind"] in ("blocked", "paused"):
         return True
     trip = conn.execute(
         "SELECT payload FROM task_events "
@@ -1968,7 +1981,7 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
         "SELECT payload FROM task_events "
         "WHERE task_id = ? AND kind IN ("
         "'blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', "
-        "'unblocked', 'changes_requested', 'review_reopened', 'status', 'reclaimed', "
+        "'unblocked', 'paused', 'changes_requested', 'review_reopened', 'status', 'reclaimed', "
         "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited'"
         ") ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
@@ -3071,6 +3084,88 @@ def edit_task(
     return True
 
 
+def pause_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None, signal_fn=None,
+) -> bool:
+    """Pause one task without losing its source phase or creating a retry.
+
+    Queued/review work is parked directly. A running worker is paused only when
+    its host-local PID and claim identity can be safely terminated; that
+    termination happens while the board write lock is held, preventing a
+    dispatcher reclaim/spawn race. An unverifiable or remote worker is refused
+    and the task remains unchanged.
+    """
+    reason = (reason or "").strip() or None
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, block_kind, block_recurrences, consecutive_failures, "
+            "last_failure_error, claim_lock, worker_pid, worker_started_at, "
+            "current_run_id FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if row is None or row["status"] not in ("todo", "ready", "review", "running"):
+            return False
+
+        prior_status = str(row["status"])
+        resume_status = (
+            _retry_status_for_run(conn, task_id)
+            if prior_status == "running" else prior_status
+        )
+        termination: dict[str, Any] = {"terminated": True, "not_running": True}
+        if prior_status == "running":
+            pid = row["worker_pid"]
+            claim_lock = row["claim_lock"]
+            if not pid or not claim_lock or not str(claim_lock).startswith(_host_prefix()):
+                raise RuntimeError(
+                    f"cannot safely pause {task_id}: its running worker has no verifiable "
+                    "host-local PID/claim identity; leave it running rather than risk duplicate work"
+                )
+            termination = _terminate_reclaimed_worker(
+                pid, claim_lock, signal_fn=signal_fn, started_at=row["worker_started_at"],
+            )
+            if not termination.get("terminated"):
+                raise RuntimeError(
+                    f"cannot pause {task_id}: worker termination was not confirmed; "
+                    "the task and its claim were left unchanged"
+                )
+        elif row["claim_lock"] is not None or row["worker_pid"] is not None:
+            raise RuntimeError(
+                f"cannot safely pause {task_id}: non-running task retains worker claim metadata"
+            )
+
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'blocked', claim_lock = NULL, claim_expires = NULL, "
+            "worker_pid = NULL, worker_started_at = NULL, block_kind = 'paused' "
+            "WHERE id = ? AND status = ? AND claim_lock IS ? AND current_run_id IS ?",
+            (task_id, prior_status, row["claim_lock"], row["current_run_id"]),
+        )
+        if cur.rowcount != 1:
+            return False
+
+        run_id = _end_or_synthesize_run(
+            conn, task_id, outcome="blocked", status="blocked",
+            summary=reason, synthesize=False,
+        )
+        _append_event(
+            conn, task_id, "paused",
+            {
+                "reason": reason,
+                "resume_status": resume_status,
+                "prior_status": prior_status,
+                "previous_block_kind": row["block_kind"],
+                "previous_block_recurrences": int(row["block_recurrences"] or 0),
+                "previous_consecutive_failures": int(row["consecutive_failures"] or 0),
+                "previous_last_failure_error": row["last_failure_error"],
+                "worker_termination": termination,
+            },
+            run_id=run_id,
+        )
+        paused_task = get_task(conn, task_id)
+
+    _fire_task_hook("kanban_task_blocked", paused_task, task_id, run_id, reason=reason, paused=True)
+    return True
+
+
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
@@ -3504,36 +3599,76 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
 
 
 def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
-    """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
-    when that is where it left off), closing any leaked run first."""
+    """``blocked``/``scheduled`` -> its resumable phase with a fresh parent gate.
+
+    Operator-paused tasks restore their pre-pause phase and prior block-loop
+    counters; ordinary blocks retain the historical recurrence semantics.
+    """
     now = int(time.time())
     with write_txn(conn):
-        resume_status = (
-            _resume_status_from_events(conn, task_id)
-            if _task_status(conn, task_id) == "blocked"
-            else "ready"
+        row = conn.execute(
+            "SELECT status, block_kind FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        is_paused = bool(row and row["status"] == "blocked" and row["block_kind"] == "paused")
+        pause_payload = (
+            _json_dict(_row_get(_latest_event(conn, task_id, "paused"), "payload"))
+            if is_paused else {}
         )
+        if is_paused:
+            resume_status = pause_payload.get("resume_status", "ready")
+            if resume_status not in ("todo", "ready", "review"):
+                resume_status = "ready"
+            restore_block_kind = pause_payload.get("previous_block_kind")
+            restore_block_recurrences = int(pause_payload.get("previous_block_recurrences") or 0)
+            restore_consecutive_failures = int(pause_payload.get("previous_consecutive_failures") or 0)
+            restore_last_failure_error = pause_payload.get("previous_last_failure_error")
+        else:
+            resume_status = (
+                _resume_status_from_events(conn, task_id)
+                if row and row["status"] == "blocked"
+                else "ready"
+            )
+            restore_block_kind = None
+            restore_block_recurrences = 0
+            restore_consecutive_failures = 0
+            restore_last_failure_error = None
+
         _reclaim_dangling_run(
             conn, task_id, statuses=("blocked", "scheduled"), now=now,
             note="invariant recovery on unblock",
         )
         # Re-gate on parent completion before restoring the source phase.
         landing_status = _landing_status_after_parents(conn, task_id)
-        new_status = (
-            "review"
-            if landing_status == "ready" and resume_status == "review"
-            else landing_status
-        )
-        # ``block_kind``/``block_recurrences`` deliberately survive the unblock:
-        # resetting them is the amnesia that let cron-unblock <-> re-block loop
-        # unbounded; only complete_task clears them. ``consecutive_failures``
-        # (the dispatcher's spawn/crash counter) IS reset — a deliberate unblock
-        # is a fresh start for the retry budget.
-        cur = conn.execute(
-            "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, "
-            "consecutive_failures = 0, last_failure_error = NULL "
-            "WHERE id = ? AND status IN ('blocked', 'scheduled')", (new_status, task_id),
-        )
+        if landing_status == "todo":
+            new_status = "todo"
+        elif resume_status == "review":
+            new_status = "review"
+        elif is_paused and resume_status == "todo":
+            new_status = "todo"
+        else:
+            new_status = "ready"
+
+        # A pause is not a retry or blocker recurrence. Restore the failure
+        # budget and block-loop history that existed before the pause; ordinary
+        # blocks keep their historical reset semantics.
+        if is_paused:
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, "
+                "consecutive_failures = ?, last_failure_error = ?, "
+                "block_kind = ?, block_recurrences = ? "
+                "WHERE id = ? AND status = 'blocked' AND block_kind = 'paused'",
+                (
+                    new_status, restore_consecutive_failures, restore_last_failure_error,
+                    restore_block_kind, restore_block_recurrences, task_id,
+                ),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, "
+                "consecutive_failures = 0, last_failure_error = NULL "
+                "WHERE id = ? AND status IN ('blocked', 'scheduled')",
+                (new_status, task_id),
+            )
         if cur.rowcount != 1:
             return False
         _append_event(

@@ -804,20 +804,25 @@ def test_reopen_review_task_honors_requested_target_and_parent_gate(
     target_status: str,
     expected_status: str,
 ) -> None:
-    """An explicit todo stays todo; an explicit ready is still dependency-gated."""
+    """An explicit todo stays todo; reopening to ready rechecks new parent links."""
     with kbc.connect() as conn:
         parent = kb.create_task(conn, title="upstream", assignee="planner")
         if parent_done:
             assert kb.complete_task(conn, parent, result="upstream complete")
-        child = kb.create_task(
-            conn, title="reviewed child", assignee="builder", parents=[parent],
-        )
+
+        # A task with an unfinished parent cannot enter review. Create and hand
+        # off the child first, then add the dependency while it is in review so
+        # this test exercises reopen_review_task's parent gate specifically.
+        child = kb.create_task(conn, title="reviewed child", assignee="builder")
         assert kb.request_review(
-            conn, child, summary="review handoff", reviewer="reviewer", force=True,
+            conn, child, summary="review handoff", reviewer="reviewer",
         )
         reviewed = kb.get_task(conn, child)
         assert reviewed is not None and reviewed.status == "review"
         assert reviewed.assignee == "reviewer"
+
+        assert kb.link_tasks(conn, parent, child) is False
+        assert kb.parent_ids(conn, child) == [parent]
 
         assert kb.reopen_review_task(conn, child, target_status=target_status)
         reopened = kb.get_task(conn, child)
