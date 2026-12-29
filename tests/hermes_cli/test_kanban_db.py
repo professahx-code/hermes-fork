@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 import time
@@ -172,6 +174,55 @@ def test_connect_migrates_legacy_db_before_optional_column_indexes(tmp_path):
 # Task creation + status inference
 # ---------------------------------------------------------------------------
 
+
+
+def test_create_task_idempotency_key_serializes_concurrent_creates(kanban_home, monkeypatch):
+    """Concurrent callers that miss the optimistic lookup must still create one task."""
+    barrier = threading.Barrier(2)
+    lock = threading.Lock()
+    entered = 0
+    original_new_task_id = kb._new_task_id
+
+    def synchronized_task_id():
+        nonlocal entered
+        with lock:
+            wait_for_peer = entered < 2
+            entered += 1
+        if wait_for_peer:
+            # Both callers reach this point only after the pre-transaction
+            # idempotency lookup returned no row.
+            barrier.wait(timeout=10)
+        return original_new_task_id()
+
+    monkeypatch.setattr(kb, "_new_task_id", synchronized_task_id)
+
+    def create(title: str) -> str:
+        with kbc.connect() as conn:
+            return kb.create_task(
+                conn, title=title, assignee="worker",
+                idempotency_key="same-logical-work-item",
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(create, "first request"),
+            pool.submit(create, "duplicate request"),
+        ]
+        task_ids = [future.result(timeout=30) for future in futures]
+
+    assert task_ids[0] == task_ids[1]
+    with kbc.connect() as conn:
+        rows = conn.execute(
+            "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived'",
+            ("same-logical-work-item",),
+        ).fetchall()
+        created = conn.execute(
+            "SELECT COUNT(*) AS n FROM task_events "
+            "WHERE task_id = ? AND kind = 'created'",
+            (task_ids[0],),
+        ).fetchone()["n"]
+    assert [row["id"] for row in rows] == [task_ids[0]]
+    assert created == 1
 
 
 # ---------------------------------------------------------------------------
