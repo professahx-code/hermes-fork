@@ -632,8 +632,6 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
     ).fetchall()
     from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill
     for row in rows:
-        if owner_reclaim_blocked(conn, row["id"]):
-            continue
         lock = row["claim_lock"] or ""
         if not lock.startswith(host_prefix):
             continue
@@ -643,6 +641,19 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         limit = int(row["max_runtime_seconds"])
         if elapsed < limit:
             continue
+
+        # A live owner admission protects an attempt from generic reclaim, but it must not
+        # suppress the task's explicit max-runtime deadline. For managed sessions the task
+        # worker is the submitter watched by the bound interpreter; terminating it propagates
+        # stop to that interpreter. The under-lock check below confirms the interpreter is gone
+        # before this run is recorded as timed_out, preserving the no-duplicate-work fence.
+        owner_attempt_in_flight = owner_reclaim_blocked(conn, row["id"])
+        if owner_attempt_in_flight:
+            _kb._log.info(
+                "kanban: task %s reached max_runtime during an owner-managed attempt; "
+                "terminating its submitter and verifying the bound interpreter exits",
+                row["id"],
+            )
 
         pid = int(row["worker_pid"])
         tid = row["id"]
