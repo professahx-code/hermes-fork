@@ -78,6 +78,35 @@ def test_pause_is_sticky_and_resumes_ready_without_retrying(kanban_home: Path) -
         assert kb.pause_task(conn, task_id) is False
 
 
+def test_pause_preserves_existing_block_loop_history(kanban_home: Path) -> None:
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="preserve retry history", assignee="worker")
+        assert kb.block_task(conn, task_id, reason="transient failure", kind="transient")
+        blocked = _task_row(conn, task_id)
+        assert blocked["status"] == "blocked"
+        assert blocked["block_kind"] == "transient"
+        assert blocked["block_recurrences"] == 1
+
+        assert kb.unblock_task(conn, task_id)
+        reopened = _task_row(conn, task_id)
+        assert reopened["status"] == "ready"
+        assert reopened["block_kind"] == "transient"
+        assert reopened["block_recurrences"] == 1
+
+        assert kb.pause_task(conn, task_id, reason="operator hold")
+        paused = _task_row(conn, task_id)
+        assert paused["status"] == "blocked"
+        assert paused["block_kind"] == "paused"
+        assert _events(conn, task_id, "paused")[-1][1]["previous_block_kind"] == "transient"
+        assert _events(conn, task_id, "paused")[-1][1]["previous_block_recurrences"] == 1
+
+        assert kb.unblock_task(conn, task_id)
+        resumed = _task_row(conn, task_id)
+        assert resumed["status"] == "ready"
+        assert resumed["block_kind"] == "transient"
+        assert resumed["block_recurrences"] == 1
+
+
 def test_pause_and_resume_preserve_review_lane(kanban_home: Path) -> None:
     with kbc.connect() as conn:
         task_id = kb.create_task(conn, title="pause reviewer handoff", assignee="builder")
