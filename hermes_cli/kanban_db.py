@@ -3085,8 +3085,9 @@ def pause_task(
     reason = (reason or "").strip() or None
     with write_txn(conn):
         row = conn.execute(
-            "SELECT status, block_kind, block_recurrences, claim_lock, worker_pid, "
-            "worker_started_at, current_run_id FROM tasks WHERE id = ?",
+            "SELECT status, block_kind, block_recurrences, consecutive_failures, "
+            "last_failure_error, claim_lock, worker_pid, worker_started_at, "
+            "current_run_id FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         if row is None or row["status"] not in ("todo", "ready", "review", "running"):
@@ -3140,6 +3141,8 @@ def pause_task(
                 "prior_status": prior_status,
                 "previous_block_kind": row["block_kind"],
                 "previous_block_recurrences": int(row["block_recurrences"] or 0),
+                "previous_consecutive_failures": int(row["consecutive_failures"] or 0),
+                "previous_last_failure_error": row["last_failure_error"],
                 "worker_termination": termination,
             },
             run_id=run_id,
@@ -3604,6 +3607,8 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
                 resume_status = "ready"
             restore_block_kind = pause_payload.get("previous_block_kind")
             restore_block_recurrences = int(pause_payload.get("previous_block_recurrences") or 0)
+            restore_consecutive_failures = int(pause_payload.get("previous_consecutive_failures") or 0)
+            restore_last_failure_error = pause_payload.get("previous_last_failure_error")
         else:
             resume_status = (
                 _resume_status_from_events(conn, task_id)
@@ -3612,6 +3617,8 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
             )
             restore_block_kind = None
             restore_block_recurrences = 0
+            restore_consecutive_failures = 0
+            restore_last_failure_error = None
 
         _reclaim_dangling_run(
             conn, task_id, statuses=("blocked", "scheduled"), now=now,
@@ -3628,15 +3635,19 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         else:
             new_status = "ready"
 
-        # A pause is not a blocker recurrence. Restore the counters that were
-        # present before the pause; normal blocks keep their existing history.
+        # A pause is not a retry or blocker recurrence. Restore the failure
+        # budget and block-loop history that existed before the pause; ordinary
+        # blocks keep their historical reset semantics.
         if is_paused:
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, "
-                "consecutive_failures = 0, last_failure_error = NULL, "
+                "consecutive_failures = ?, last_failure_error = ?, "
                 "block_kind = ?, block_recurrences = ? "
                 "WHERE id = ? AND status = 'blocked' AND block_kind = 'paused'",
-                (new_status, restore_block_kind, restore_block_recurrences, task_id),
+                (
+                    new_status, restore_consecutive_failures, restore_last_failure_error,
+                    restore_block_kind, restore_block_recurrences, task_id,
+                ),
             )
         else:
             cur = conn.execute(
