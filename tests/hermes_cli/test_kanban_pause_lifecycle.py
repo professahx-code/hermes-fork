@@ -31,7 +31,8 @@ def kanban_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _task_row(conn, task_id: str):
     return conn.execute(
         "SELECT status, block_kind, block_recurrences, current_run_id, "
-        "claim_lock, worker_pid FROM tasks WHERE id = ?",
+        "claim_lock, worker_pid, consecutive_failures, last_failure_error "
+        "FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
 
