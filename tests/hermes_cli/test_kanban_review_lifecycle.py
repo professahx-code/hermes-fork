@@ -809,15 +809,19 @@ def test_reopen_review_task_honors_requested_target_and_parent_gate(
         parent = kb.create_task(conn, title="upstream", assignee="planner")
         if parent_done:
             assert kb.complete_task(conn, parent, result="upstream complete")
-        child = kb.create_task(
-            conn, title="reviewed child", assignee="builder", parents=[parent],
-        )
+        # Establish the valid review handoff first. Then attach the parent
+        # so the unfinished-parent case exercises reopen's dependency gate,
+        # not request_review's earlier parent-satisfaction guard.
+        child = kb.create_task(conn, title="reviewed child", assignee="builder")
         assert kb.request_review(
             conn, child, summary="review handoff", reviewer="reviewer", force=True,
         )
         reviewed = kb.get_task(conn, child)
         assert reviewed is not None and reviewed.status == "review"
         assert reviewed.assignee == "reviewer"
+
+        assert kb.link_tasks(conn, parent, child) is False
+        assert kb.parent_ids(conn, child) == [parent]
 
         assert kb.reopen_review_task(conn, child, target_status=target_status)
         reopened = kb.get_task(conn, child)
