@@ -3605,18 +3605,33 @@ def bulk_move_refusal(conn: sqlite3.Connection, task_id: str, status: str) -> Op
     return HELD_REASON if is_loop_parked(conn, task_id) else None
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
-    """``blocked``/``scheduled`` -> its resumable phase with a fresh parent gate.
+def unblock_task(
+    conn: sqlite3.Connection, task_id: str, *, allow_loop_parked: bool = False,
+) -> bool:
+    """Resume a blocked/paused task, rechecking parent gates and preserving human holds.
 
-    Operator-paused tasks restore their pre-pause phase and prior block-loop
-    counters; ordinary blocks retain the historical recurrence semantics.
+    Operator pauses restore their pre-pause phase and failure history without
+    requiring the human-hold override. Other sticky loop-parked tasks retain the
+    existing explicit `allow_loop_parked` gate.
     """
     now = int(time.time())
     with write_txn(conn):
         row = conn.execute(
             "SELECT status, block_kind FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
-        is_paused = bool(row and row["status"] == "blocked" and row["block_kind"] == "paused")
+        if row is None:
+            return False
+        status = str(row["status"])
+        is_paused = status == "blocked" and row["block_kind"] == "paused"
+        held = (
+            status in ("triage", "blocked", "scheduled")
+            and is_loop_parked(conn, task_id)
+        )
+        if (held and not is_paused and not allow_loop_parked) or (
+            status not in ("blocked", "scheduled") and not (held and allow_loop_parked)
+        ):
+            return False
+
         pause_payload = (
             _json_dict(_row_get(_latest_event(conn, task_id, "paused"), "payload"))
             if is_paused else {}
@@ -3630,18 +3645,14 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
             restore_consecutive_failures = int(pause_payload.get("previous_consecutive_failures") or 0)
             restore_last_failure_error = pause_payload.get("previous_last_failure_error")
         else:
-            resume_status = (
-                _resume_status_from_events(conn, task_id)
-                if row and row["status"] == "blocked"
-                else "ready"
-            )
+            resume_status = "ready" if status == "scheduled" else _resume_status_from_events(conn, task_id)
             restore_block_kind = None
             restore_block_recurrences = 0
             restore_consecutive_failures = 0
             restore_last_failure_error = None
 
         _reclaim_dangling_run(
-            conn, task_id, statuses=("blocked", "scheduled"), now=now,
+            conn, task_id, statuses=(status,), now=now,
             note="invariant recovery on unblock",
         )
         # Re-gate on parent completion before restoring the source phase.
@@ -3673,8 +3684,8 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, "
                 "consecutive_failures = 0, last_failure_error = NULL "
-                "WHERE id = ? AND status IN ('blocked', 'scheduled')",
-                (new_status, task_id),
+                "WHERE id = ? AND status = ?",
+                (new_status, task_id, status),
             )
         if cur.rowcount != 1:
             return False

@@ -276,3 +276,19 @@ def test_pause_command_is_available_through_hermes_kanban(kanban_home: Path) -> 
         task = kb.get_task(conn, task_id)
         assert task is not None and task.status == "blocked"
         assert task.block_kind == "paused"
+
+
+def test_unblock_preserves_loop_parked_human_override(kanban_home: Path) -> None:
+    """Non-pause sticky blocks still require the explicit human override."""
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="human-held task", assignee="worker")
+        assert kb.claim_task(conn, task_id) is not None
+        assert kb.block_task(conn, task_id, reason="needs owner input", kind="needs_input")
+        assert kb.get_task(conn, task_id).status == "blocked"
+        assert kb.is_loop_parked(conn, task_id)
+
+        assert kb.unblock_task(conn, task_id) is False
+        assert kb.get_task(conn, task_id).status == "blocked"
+        assert kb.unblock_task(conn, task_id, allow_loop_parked=True) is True
+        assert kb.get_task(conn, task_id).status == "ready"
+
