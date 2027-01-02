@@ -426,6 +426,17 @@ hermes kanban create "nightly ops review" \
     --json
 ```
 
+### Operator pause and resume
+
+Use `pause` for a deliberate operator hold, not a failure or retry:
+
+```bash
+hermes kanban pause t_abc "waiting for owner input"
+hermes kanban unblock t_abc
+```
+
+Pause records the previous phase and failure/block-loop history in the task event log. Queued and review tasks are parked in the existing `blocked` lane and are not auto-promoted. A running task is paused only when Hermes can verify its host-local worker PID and claim and confirm termination; otherwise the command refuses without releasing the claim. `unblock` restores the previous phase and rechecks parent dependencies. Use `block` for an actual block and `schedule` for time-based work.
+
 ### Bulk CLI verbs
 
 All the lifecycle verbs accept multiple ids so you can clean up a batch

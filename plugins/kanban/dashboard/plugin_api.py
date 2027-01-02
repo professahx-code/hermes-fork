@@ -671,7 +671,7 @@ def _drag_to(conn, task_id: str, s: str) -> bool:
         # A person moved this card; the bulk route has already refused a held one.
         return kanban_db.unblock_task(conn, task_id, allow_loop_parked=True)
     if current is not None and current.status == "review":
-        return kanban_db.reopen_review_task(conn, task_id)
+        return kanban_db.reopen_review_task(conn, task_id, target_status=s)
     return _set_status_direct(conn, task_id, s)
 
 

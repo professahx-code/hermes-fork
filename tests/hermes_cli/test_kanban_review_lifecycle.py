@@ -836,3 +836,47 @@ def test_synthesized_run_for_unassigned_card_keeps_null_profile(kanban_home: Pat
             "SELECT profile, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (tid,),
         ).fetchone()
         assert (run["outcome"], run["profile"]) == ("blocked", None)
+
+
+@pytest.mark.parametrize(
+    ("parent_done", "target_status", "expected_status"),
+    [
+        (False, "todo", "todo"),
+        (True, "todo", "todo"),
+        (False, "ready", "todo"),
+        (True, "ready", "ready"),
+    ],
+)
+def test_reopen_review_task_honors_requested_target_and_parent_gate(
+    kanban_home: Path,
+    parent_done: bool,
+    target_status: str,
+    expected_status: str,
+) -> None:
+    """An explicit todo stays todo; reopening to ready rechecks new parent links."""
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="upstream", assignee="planner")
+        if parent_done:
+            assert kb.complete_task(conn, parent, result="upstream complete")
+
+        # A task with an unfinished parent cannot enter review. Create and hand
+        # off the child first, then add the dependency while it is in review so
+        # this test exercises reopen_review_task's parent gate specifically.
+        child = kb.create_task(conn, title="reviewed child", assignee="builder")
+        assert kb.request_review(
+            conn, child, summary="review handoff", reviewer="reviewer",
+        )
+        reviewed = kb.get_task(conn, child)
+        assert reviewed is not None and reviewed.status == "review"
+        assert reviewed.assignee == "reviewer"
+
+        assert kb.link_tasks(conn, parent, child) is False
+        assert kb.parent_ids(conn, child) == [parent]
+
+        assert kb.reopen_review_task(conn, child, target_status=target_status)
+        reopened = kb.get_task(conn, child)
+        assert reopened is not None
+        assert reopened.status == expected_status
+        assert reopened.assignee == "builder"
+        event = _events(conn, child, kind="review_reopened")[-1]
+        assert event[1]["status"] == expected_status
