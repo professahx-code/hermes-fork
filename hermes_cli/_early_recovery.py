@@ -956,11 +956,13 @@ def restore_interrupted_pull(project_root: Path | None = None, *, after_failure:
     """
     try:
         root = _project_root() if project_root is None else project_root
+        # Do not even probe the checkout's Git metadata from its own test process:
+        # linked worktree admin dirs may live under the operator's guarded Hermes home.
+        if _pytest_owns_live_checkout(root):
+            return False
         marker = interrupted_pull_marker(root)
         if not marker.is_file() and not (Path(root) / ZIP_SWAP_JOURNAL).is_file():
             return False  # fast path: nothing to repair, no lock taken
-        if _pytest_owns_live_checkout(root):
-            return False
         # A live `hermes update` (or its build/completion/git, after its updater died) owns the
         # checkout: its own transaction settles the tree, and repairing under it races its git.
         busy_note = "⚠ Not repairing the checkout now: {}. Launch again once it finishes."
@@ -1362,7 +1364,8 @@ def _pytest_owns_live_checkout(root: Path) -> bool:
 
     Copied installations in tmp_path remain eligible for real recovery tests.
     """
-    return "PYTEST_CURRENT_TEST" in os.environ and root == Path(__file__).resolve().parent.parent
+    in_test_process = "PYTEST_CURRENT_TEST" in os.environ or bool(os.environ.get("HERMES_TEST_ISOLATION"))
+    return in_test_process and root == Path(__file__).resolve().parent.parent
 
 
 def _missing_environment(root: Path) -> bool:
