@@ -110,9 +110,9 @@ async def test_empty_json_object_in_retry_mode_fails_closed_without_admission(tm
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     (scripts / "canonicalizer.py").write_text(
-        "import sys\\n"
-        "sys.stdin.read()\\n"
-        "print('{}')\\n",
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "print('{}')\n",
         encoding="utf-8",
     )
     secret = "fixture-empty-secret"
