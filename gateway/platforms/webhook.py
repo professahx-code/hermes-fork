@@ -325,6 +325,15 @@ class WebhookAdapter(BasePlatformAdapter):
                              f"Refusing to start to prevent accidental exposure.")
         if pin_error := _signature_pin_error(name, route):
             raise ValueError(pin_error)
+        script_failure_mode = route.get("script_failure_mode", "ignore")
+        if script_failure_mode not in {"ignore", "retry"}:
+            raise ValueError(
+                f"[webhook] Route '{name}' script_failure_mode must be 'ignore' or 'retry'."
+            )
+        if script_failure_mode == "retry" and not route.get("script"):
+            raise ValueError(
+                f"[webhook] Route '{name}' sets script_failure_mode='retry' without a script."
+            )
         if route.get("deliver_only"):
             deliver = route.get("deliver", "log")
             if not deliver or deliver == "log":
@@ -541,6 +550,19 @@ class WebhookAdapter(BasePlatformAdapter):
             return False
         if pin_error := _signature_pin_error(name, route):
             logger.warning("%s Dynamic route skipped.", pin_error)
+            return False
+        script_failure_mode = route.get("script_failure_mode", "ignore")
+        if script_failure_mode not in {"ignore", "retry"}:
+            logger.warning(
+                "[webhook] Dynamic route '%s' skipped: script_failure_mode must be 'ignore' or 'retry'.",
+                name,
+            )
+            return False
+        if script_failure_mode == "retry" and not route.get("script"):
+            logger.warning(
+                "[webhook] Dynamic route '%s' skipped: script_failure_mode='retry' requires script.",
+                name,
+            )
             return False
         if not is_dispatchable_target(deliver := route.get("deliver", "log")):
             logger.warning("[webhook] Dynamic route '%s' skipped: unknown delivery target %r. "
@@ -851,11 +873,35 @@ class WebhookAdapter(BasePlatformAdapter):
             if script:
                 # Shells out (up to its timeout) — worker thread so the loop isn't blocked; to_thread
                 # copies contextvars so the profile scope follows.
+                retry_on_failure = route_config.get("script_failure_mode", "ignore") == "retry"
                 keep, transformed_payload = await asyncio.to_thread(
-                    self._route_processor.run_route_script, script, payload)
+                    self._route_processor.run_route_script, script, payload,
+                    event_type=event_type, strict_json=retry_on_failure)
                 if not keep:
+                    if retry_on_failure:
+                        logger.warning(
+                            "[webhook] preprocessing failed; refusing acknowledgement event=%s route=%s delivery=%s",
+                            event_type, route_name, delivery_id,
+                        )
+                        return web.json_response(
+                            {"error": "Webhook preprocessing unavailable; retry this delivery"},
+                            status=503,
+                            headers={"Retry-After": "30"},
+                        )
                     logger.info("[webhook] script ignored event=%s route=%s", event_type, route_name)
                     return web.json_response({"status": "ignored", "reason": "script", "route": route_name})
+                if transformed_payload and transformed_payload.get("__hermes_ignore__") is True:
+                    return web.json_response({"status": "ignored", "reason": "script", "route": route_name})
+                if transformed_payload and transformed_payload.get("__hermes_retry__") is True:
+                    logger.warning(
+                        "[webhook] preprocessing requested retry event=%s route=%s delivery=%s",
+                        event_type, route_name, delivery_id,
+                    )
+                    return web.json_response(
+                        {"error": "Webhook preprocessing unavailable; retry this delivery"},
+                        status=503,
+                        headers={"Retry-After": "30"},
+                    )
                 payload = transformed_payload or payload
 
             def render(limit: Optional[int] = None) -> str:

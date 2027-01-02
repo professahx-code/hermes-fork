@@ -166,11 +166,16 @@ class WebhookRouteProcessor:
             return False
         return all(self.filter_matches(spec, payload, event_type, headers) for spec in filters)
 
-    def run_route_script(self, script_value: Any, payload: dict) -> tuple[bool, Optional[dict]]:
+    def run_route_script(
+        self, script_value: Any, payload: dict, *, event_type: Optional[str] = None,
+        strict_json: bool = False
+    ) -> tuple[bool, Optional[dict]]:
         """Run a route script and return (should_continue, transformed_payload).
 
-        Non-zero exit, empty/``[SILENT]`` stdout, or a ``[SILENT]``/``__hermes_ignore__`` flag drops the
-        webhook; JSON-object stdout replaces the payload, other text is attached as ``script_output``.
+        Non-zero exit or empty stdout drops the webhook; explicit ignore/retry markers
+        remain distinguishable so retry-mode routes can refuse without ack. JSON-object
+        stdout replaces the payload; other text is attached as ``script_output``
+        unless strict_json is requested.
         """
         path, error = _resolve_script_path(script_value)
         if error or path is None:
@@ -190,8 +195,10 @@ class WebhookRouteProcessor:
         try:
             from terminal_backends.local import build_subprocess_env
             popen_kwargs = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+            script_payload = ({**payload, "_hermes_event_type": event_type}
+                             if event_type else payload)
             result = subprocess.run(
-                [interpreter, str(path)], input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                [interpreter, str(path)], input=json.dumps(script_payload), capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=self.script_timeout_seconds, cwd=str(path.parent), env=build_subprocess_env(), **popen_kwargs,
                 check=False,
             )
@@ -213,14 +220,20 @@ class WebhookRouteProcessor:
             # started" signature (WSL stub, missing shebang target) and must reach errors.log.
             level = logging.WARNING if not stdout and not stderr else logging.INFO
             logger.log(level, "[webhook] script ignored webhook path=%s code=%s stderr=%s", path.name, result.returncode, stderr[:200])
-        if result.returncode != 0 or not stdout or stdout == "[SILENT]":
+        if result.returncode != 0 or not stdout:
             return False, None
+        if stdout == "[SILENT]":
+            return True, {"__hermes_ignore__": True}
         try:
             transformed = json.loads(stdout)
         except json.JSONDecodeError:
+            if strict_json:
+                logger.warning("[webhook] script must return a JSON object in retry mode: %s", path.name)
+                return False, None
             transformed = {**payload, "script_output": stdout}
         if not isinstance(transformed, dict):
             logger.warning("[webhook] script stdout must be a JSON object or text")
             return False, None
-        silenced = transformed.get("[SILENT]") is True or transformed.get("__hermes_ignore__") is True
-        return (False, None) if silenced else (True, transformed)
+        if transformed.get("[SILENT]") is True:
+            return True, {"__hermes_ignore__": True}
+        return True, transformed
