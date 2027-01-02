@@ -33,6 +33,18 @@ def test_bootstrap_and_pm_cli_work_without_site_packages(tmp_path, prefix):
     assert "hermes pm repair" in result.stdout
 
 
+@pytest.mark.parametrize("test_marker", ["PYTEST_CURRENT_TEST", "HERMES_TEST_ISOLATION"])
+def test_restore_skips_test_owned_checkout_before_git_marker_probe(monkeypatch, test_marker):
+    root = Path(er.__file__).resolve().parent.parent
+    monkeypatch.setenv(test_marker, "test-context")
+
+    def forbidden_marker_probe(_root):
+        pytest.fail("test-owned checkout must be skipped before probing linked-worktree Git metadata")
+
+    monkeypatch.setattr(er, "interrupted_pull_marker", forbidden_marker_probe)
+    assert er.restore_interrupted_pull(root) is False
+
+
 @pytest.mark.parametrize("marker_name", [".update-incomplete", ".lazy-refresh-incomplete"])
 def test_marker_requests_pm_repair_then_clears(tmp_path, monkeypatch, capsys, marker_name):
     root = _project(tmp_path)
