@@ -137,6 +137,54 @@ async def test_intentional_ignore_is_still_http_200_in_retry_mode(tmp_path, monk
 
 
 @pytest.mark.asyncio
+async def test_successful_canonical_transform_is_admitted_and_deduplicated(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "canonicalizer.py").write_text(
+        "import json, sys\n"
+        "payload = json.load(sys.stdin)\n"
+        "assert payload['_hermes_event_type'] == 'issues'\n"
+        "print(json.dumps({"
+        "'_hermes_canonical_github_event': True, "
+        "'event_type': 'issues', 'action': 'opened', "
+        "'repository': {'full_name': 'professahx-code/zoe-workspace'}, "
+        "'issue': {'number': 17, 'title': 'Canonical from REST'}"
+        "}))\n",
+        encoding="utf-8",
+    )
+    adapter = WebhookAdapter(PlatformConfig(enabled=True, extra={
+        "host": "127.0.0.1", "port": 0,
+        "routes": {"github-issues": {
+            "secret": "fixture-secret", "signature": "github", "events": ["issues"],
+            "script": "canonicalizer.py", "script_failure_mode": "retry",
+            "prompt": "Issue title: {issue.title}",
+        }},
+    }))
+    captured = []
+    async def observe(event):
+        captured.append(event)
+    adapter.handle_message = observe
+    app = _app(adapter)
+    body = _event()
+    headers = {
+        "X-GitHub-Event": "issues",
+        "X-GitHub-Delivery": "fixture-delivery-success",
+        "X-Hub-Signature-256": _signature(body, "fixture-secret"),
+    }
+    async with TestClient(TestServer(app)) as client:
+        first = await client.post("/webhooks/github-issues", data=body, headers=headers)
+        assert first.status == 202
+        assert len(captured) == 1
+        assert captured[0].text == "Issue title: Canonical from REST"
+
+        duplicate = await client.post("/webhooks/github-issues", data=body, headers=headers)
+        assert duplicate.status == 200
+        assert (await duplicate.json())["status"] == "duplicate"
+        assert len(captured) == 1
+
+
+@pytest.mark.asyncio
 async def test_default_script_mode_keeps_legacy_ignore_behavior(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     scripts = tmp_path / "scripts"
