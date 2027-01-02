@@ -105,6 +105,44 @@ async def test_retry_mode_requires_json_and_returns_503(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_empty_json_object_in_retry_mode_fails_closed_without_admission(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "canonicalizer.py").write_text(
+        "import sys\\n"
+        "sys.stdin.read()\\n"
+        "print('{}')\\n",
+        encoding="utf-8",
+    )
+    secret = "fixture-empty-secret"
+    adapter = WebhookAdapter(PlatformConfig(enabled=True, extra={
+        "host": "127.0.0.1", "port": 0,
+        "routes": {"github-issues": {
+            "secret": secret, "signature": "github", "events": ["issues"],
+            "script": "canonicalizer.py", "script_failure_mode": "retry",
+            "prompt": "Issue title: {issue.title}",
+        }},
+    }))
+    app = _app(adapter)
+    body = _event()
+    headers = {
+        "X-GitHub-Event": "issues",
+        "X-GitHub-Delivery": "fixture-empty-transform",
+        "X-Hub-Signature-256": _signature(body, secret),
+    }
+    with patch.object(adapter, "_dispatch_agent_run", new_callable=AsyncMock) as dispatch:
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/webhooks/github-issues", data=body, headers=headers)
+            assert response.status == 503
+            assert response.headers.get("Retry-After") == "30"
+            assert await response.json() == {
+                "error": "Webhook preprocessing unavailable; retry this delivery"
+            }
+        dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_intentional_ignore_is_still_http_200_in_retry_mode(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     scripts = tmp_path / "scripts"
