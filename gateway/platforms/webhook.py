@@ -902,7 +902,19 @@ class WebhookAdapter(BasePlatformAdapter):
                         status=503,
                         headers={"Retry-After": "30"},
                     )
-                payload = transformed_payload or payload
+                if retry_on_failure and not transformed_payload:
+                    # Required preprocessing must never fall back to the untrusted request body.
+                    logger.warning(
+                        "[webhook] preprocessing returned an empty object; refusing acknowledgement "
+                        "event=%s route=%s delivery=%s",
+                        event_type, route_name, delivery_id,
+                    )
+                    return web.json_response(
+                        {"error": "Webhook preprocessing unavailable; retry this delivery"},
+                        status=503,
+                        headers={"Retry-After": "30"},
+                    )
+                payload = transformed_payload if retry_on_failure else (transformed_payload or payload)
 
             def render(limit: Optional[int] = None) -> str:
                 return (render_mcp_event_prompt(self, route_config, payload, event_type, route_name, reader, limit)
