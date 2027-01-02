@@ -21,10 +21,6 @@ from hermes_cli import kanban_workflow as kw
 
 W = kw.DEFAULT_WORKFLOW
 
-# Accepted moves whose card lands somewhere other than the requested column.
-# review -> todo goes through reopen_review_task, which re-gates to ``ready``.
-_KNOWN_REDIRECTS = {("review", "todo"): "ready"}
-
 
 def _load_plugin_router():
     plugin_file = Path(__file__).resolve().parents[2] / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
@@ -88,7 +84,7 @@ def test_manual_moves_match_server(client, src):
         accepted = r.status_code == 200
         if accepted != W.can_move(src, dst):
             mismatches.append(f"{src}->{dst}: server {r.status_code}, workflow can_move={W.can_move(src, dst)}")
-        elif accepted and landed != _KNOWN_REDIRECTS.get((src, dst), dst):
+        elif accepted and landed != dst:
             mismatches.append(f"{src}->{dst}: landed in {landed}")
     assert not mismatches, "\n".join(mismatches)
 

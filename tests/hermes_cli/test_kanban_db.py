@@ -6,8 +6,10 @@ import json
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -2002,3 +2004,127 @@ def test_archive_non_running_task_does_not_attempt_termination(kanban_home):
             (t,),
         ).fetchone()
         assert row is None
+
+def test_create_task_idempotency_key_serializes_concurrent_creates(kanban_home, monkeypatch):
+    """Concurrent callers that miss the optimistic lookup must still create one task."""
+    barrier = threading.Barrier(2)
+    lock = threading.Lock()
+    entered = 0
+    original_new_task_id = kb._new_task_id
+
+    def synchronized_task_id():
+        nonlocal entered
+        with lock:
+            wait_for_peer = entered < 2
+            entered += 1
+        if wait_for_peer:
+            # Both callers reach this point only after the pre-transaction
+            # idempotency lookup returned no row.
+            barrier.wait(timeout=10)
+        return original_new_task_id()
+
+    monkeypatch.setattr(kb, "_new_task_id", synchronized_task_id)
+
+    def create(title: str) -> str:
+        with kbc.connect() as conn:
+            return kb.create_task(
+                conn, title=title, assignee="worker",
+                idempotency_key="same-logical-work-item",
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(create, "first request"),
+            pool.submit(create, "duplicate request"),
+        ]
+        task_ids = [future.result(timeout=30) for future in futures]
+
+    assert task_ids[0] == task_ids[1]
+    with kbc.connect() as conn:
+        rows = conn.execute(
+            "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived'",
+            ("same-logical-work-item",),
+        ).fetchall()
+        created = conn.execute(
+            "SELECT COUNT(*) AS n FROM task_events "
+            "WHERE task_id = ? AND kind = 'created'",
+            (task_ids[0],),
+        ).fetchone()["n"]
+    assert [row["id"] for row in rows] == [task_ids[0]]
+    assert created == 1
+
+
+# ---------------------------------------------------------------------------
+# Links + dependency resolution
+# ---------------------------------------------------------------------------
+
+
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# Atomic claim (CAS)
+# ---------------------------------------------------------------------------
+
+def test_complete_and_archive_are_idempotent_and_preserve_audit_history(kanban_home):
+    """Repeated completion/archive requests are no-ops and do not fork history."""
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="idempotent lifecycle", assignee="worker")
+
+        assert kb.complete_task(conn, task_id, result="first completion") is True
+        completed_runs = conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()[0]
+        completed_events = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'completed'",
+            (task_id,),
+        ).fetchone()[0]
+        event_count = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ?", (task_id,),
+        ).fetchone()[0]
+
+        # The second request must not overwrite the durable result or add a run/event.
+        assert kb.complete_task(conn, task_id, result="duplicate completion") is False
+        task = kb.get_task(conn, task_id)
+        assert task is not None and task.status == "done"
+        assert task.result == "first completion"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()[0] == completed_runs
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'completed'",
+            (task_id,),
+        ).fetchone()[0] == completed_events == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ?", (task_id,),
+        ).fetchone()[0] == event_count
+
+        assert kb.archive_task(conn, task_id) is True
+        archived_events = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'archived'",
+            (task_id,),
+        ).fetchone()[0]
+        archived_event_count = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ?", (task_id,),
+        ).fetchone()[0]
+        archived_run_count = conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()[0]
+
+        # Re-archiving must not duplicate the archived event or disturb run history.
+        assert kb.archive_task(conn, task_id) is False
+        task = kb.get_task(conn, task_id)
+        assert task is not None and task.status == "archived"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'archived'",
+            (task_id,),
+        ).fetchone()[0] == archived_events == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ?", (task_id,),
+        ).fetchone()[0] == archived_event_count
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()[0] == archived_run_count == completed_runs
+
